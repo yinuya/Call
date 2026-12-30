@@ -36,6 +36,8 @@ let localStream = null, peerConnection = null, qualityIndex = 2;
 let globalStops = [], callStops = [], qualityTimer = null, inviteWatchers = new Map();
 let applyingQuality = false, lastQualityChange = 0, pendingIceCandidates = [], remoteDescriptionReady = false;
 let previousRtpCounters = new Map();
+let remoteMediaStream = null;
+let remoteTrackSeen = false;
 const status = message => { $("status").textContent = message; };
 const sessionRef = () => ref(db, `callSessions/${callId}`);
 const stopAll = list => { for (const stop of list.splice(0)) { try { stop(); } catch {} } };
@@ -177,19 +179,62 @@ function createPeerConnection() {
     const candidateRef = push(ref(db, `callSessions/${callId}/candidates/${uid}`));
     set(candidateRef, event.candidate.toJSON()).catch(error => status(`ICE signalling error: ${error.message}`));
   };
-  pc.ontrack = event => {
+  pc.ontrack = async event => {
     const remoteVideo = $("remotePreview");
-    if (event.streams?.[0]) remoteVideo.srcObject = event.streams[0];
-    remoteVideo.play().catch(() => {});
+    // Some browsers (notably mobile WebViews) omit event.streams. Build a
+    // MediaStream from the received track so the remote video still renders.
+    if (event.streams && event.streams[0]) {
+      remoteMediaStream = event.streams[0];
+    } else {
+      if (!remoteMediaStream) remoteMediaStream = new MediaStream();
+      if (!remoteMediaStream.getTracks().some(track => track.id === event.track.id)) {
+        remoteMediaStream.addTrack(event.track);
+      }
+    }
+    remoteVideo.srcObject = remoteMediaStream;
+    remoteVideo.autoplay = true;
+    remoteVideo.playsInline = true;
+    remoteTrackSeen = true;
+    $("remoteTag").textContent = `${peerName} · video received`;
+    try { await remoteVideo.play(); }
+    catch (error) {
+      $("remoteTag").textContent = `${peerName} · tap video to play`;
+      console.debug("Remote autoplay was blocked", error);
+    }
+    event.track.onunmute = () => {
+      remoteVideo.play().catch(() => {});
+      $("remoteTag").textContent = `${peerName} · live`;
+    };
+    event.track.onended = () => {
+      $("remoteTag").textContent = `${peerName} · video paused`;
+    };
   };
   pc.onconnectionstatechange = () => {
     const state = pc.connectionState;
-    if (state === "connected") status(`Connected to ${peerName}. Camera on, microphone off.`);
-    if (state === "disconnected") status("Connection interrupted. Trying to reconnect…");
-    if (state === "failed") status("Connection failed. A TURN relay may be required on this network.");
+    if (state === "connected") {
+      status(`Connected to ${peerName}. Camera on, microphone off.`);
+      if (!remoteTrackSeen) $("remoteTag").textContent = `${peerName} · connected, waiting for video`;
+    }
+    if (state === "connecting") $("remoteTag").textContent = `${peerName} · connecting…`;
+    if (state === "disconnected") {
+      status("Connection interrupted. Trying to reconnect…");
+      $("remoteTag").textContent = `${peerName} · reconnecting…`;
+    }
+    if (state === "failed") {
+      status("Connection failed. Check TURN relay and Firebase signalling settings.");
+      $("remoteTag").textContent = `${peerName} · connection failed`;
+    }
   };
   pc.oniceconnectionstatechange = () => {
-    if (pc.iceConnectionState === "failed") pc.restartIce();
+    const ice = pc.iceConnectionState;
+    if (ice === "checking") $("remoteTag").textContent = `${peerName} · checking network…`;
+    if (ice === "connected" || ice === "completed") {
+      if (!remoteTrackSeen) $("remoteTag").textContent = `${peerName} · network connected, waiting for video`;
+    }
+    if (ice === "failed") {
+      $("remoteTag").textContent = `${peerName} · network failed (TURN may be needed)`;
+      try { pc.restartIce(); } catch {}
+    }
   };
   return pc;
 }
@@ -198,6 +243,9 @@ async function enterCall(id, otherId, otherName, isCaller) {
   if (callId) return;
   callId = id; peerId = otherId; peerName = otherName;
   pendingIceCandidates = []; remoteDescriptionReady = false; previousRtpCounters.clear();
+  remoteMediaStream = null; remoteTrackSeen = false;
+  $("remotePreview").srcObject = null;
+  $("remoteTag").textContent = `${peerName} · starting camera…`;
   $("leaveBtn").disabled = false;
   $("remoteTag").textContent = `${peerName} · connecting`;
   try {
@@ -213,11 +261,14 @@ async function enterCall(id, otherId, otherName, isCaller) {
     await $("localPreview").play();
 
     const root = ref(db, `callSessions/${callId}`);
-    if (isCaller) {
-      await set(root, { members: { [uid]: true, [peerId]: true }, createdAt: Date.now(), state: "active" });
-    } else {
-      await update(root, { [`members/${uid}`]: true, [`members/${peerId}`]: true, state: "active" });
-    }
+    // Use update on both sides. A root-level set() can erase the other
+    // participant's candidates/offer if both devices enter at nearly the same time.
+    await update(root, {
+      [`members/${uid}`]: true,
+      [`members/${peerId}`]: true,
+      state: "active",
+      [`joinedAt/${uid}`]: Date.now()
+    });
     await onDisconnect(ref(db, `callSessions/${callId}/members/${uid}`)).remove();
 
     peerConnection = createPeerConnection();
@@ -425,6 +476,7 @@ async function leaveCall(notifyPeer = true) {
   localStream = null;
   $("localPreview").srcObject = null;
   $("remotePreview").srcObject = null;
+  remoteMediaStream = null; remoteTrackSeen = false;
   $("remoteTag").textContent = "Remote · waiting";
   if (oldCallId && uid) {
     try { await remove(ref(db, `callSessions/${oldCallId}/members/${uid}`)); } catch {}
