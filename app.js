@@ -41,6 +41,45 @@ let previousRtpCounters = new Map();
 let remoteMediaStream = null;
 let remoteTrackSeen = false;
 const status = message => { $("status").textContent = message; };
+
+async function requestCameraStream(preset) {
+  if (!window.isSecureContext) {
+    throw new Error("Camera requires HTTPS. Open the hosted website using an https:// address.");
+  }
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+    throw new Error("Camera API is unavailable. Update Android System WebView/Chrome and enable WebView camera permission.");
+  }
+
+  const constraints = {
+    audio: false,
+    video: {
+      width: { ideal: preset.w },
+      height: { ideal: preset.h },
+      frameRate: { ideal: preset.fps, max: preset.fps },
+      facingMode: { ideal: "user" }
+    }
+  };
+
+  try {
+    return await navigator.mediaDevices.getUserMedia(constraints);
+  } catch (error) {
+    // Some Android WebView camera providers reject ideal resolution/facing constraints.
+    if (error.name === "OverconstrainedError" || error.name === "ConstraintNotSatisfiedError") {
+      return await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    }
+    const messages = {
+      NotAllowedError: "Camera permission was denied. Allow Camera permission for the Android app and this website, then try again.",
+      PermissionDeniedError: "Camera permission was denied. Allow Camera permission for the Android app and this website, then try again.",
+      NotFoundError: "No camera was found on this device.",
+      NotReadableError: "The camera is busy or unavailable. Close other camera apps and try again.",
+      AbortError: "Android could not start the camera. Close other camera apps and retry.",
+      SecurityError: "Camera access is blocked. Use HTTPS and grant WebView camera permission.",
+      TypeError: "Camera access is unavailable. Check the HTTPS address and Android WebView settings."
+    };
+    throw new Error(messages[error.name] || `Camera could not start (${error.name || "unknown error"}): ${error.message || "check Android camera permission"}`);
+  }
+}
+
 const sessionRef = () => ref(db, `callSessions/${callId}`);
 const stopAll = list => { for (const stop of list.splice(0)) { try { stop(); } catch {} } };
 
@@ -328,13 +367,7 @@ async function enterCall(id, otherId, otherName, isCaller) {
   $("remoteTag").textContent = `${peerName} · connecting`;
   try {
     const initial = QUALITY[2];
-    localStream = await navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: initial.w }, height: { ideal: initial.h },
-        frameRate: { ideal: initial.fps, max: 30 }, facingMode: "user"
-      },
-      audio: false
-    });
+    localStream = await requestCameraStream(initial);
     $("localPreview").srcObject = localStream;
     await $("localPreview").play();
 
@@ -409,8 +442,9 @@ async function enterCall(id, otherId, otherName, isCaller) {
     qualityTimer = setInterval(monitorConnection, 4000);
     status(`Calling ${peerName}…`);
   } catch (error) {
-    status(`Camera/call error: ${error.message}`);
-    await leaveCall(true);
+    const message = error.message || "Unknown camera/call error";
+    await leaveCall(false);
+    status(`Camera/call error: ${message}`);
   }
 }
 
@@ -440,10 +474,7 @@ async function enterGroupCall(id, isHost, hostUid, hostName) {
   status("Starting group video call…");
   try {
     const initial = QUALITY[1];
-    localStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: initial.w }, height: { ideal: initial.h }, frameRate: { ideal: initial.fps, max: 24 }, facingMode: "user" },
-      audio: false
-    });
+    localStream = await requestCameraStream(initial);
     $("localPreview").srcObject = localStream;
     await $("localPreview").play();
     const root = ref(db, `callSessions/${id}`);
@@ -483,8 +514,9 @@ async function enterGroupCall(id, isHost, hostUid, hostName) {
     qualityTimer = setInterval(monitorConnection, 5000);
     status(isHost ? "Group call started. Waiting for participants…" : `Joining ${hostName}'s group call…`);
   } catch (error) {
-    status(`Group call error: ${error.message}`);
+    const message = error.message || "Unknown camera error";
     await leaveCall(false);
+    status(`Group call error: ${message}`);
   }
 }
 
