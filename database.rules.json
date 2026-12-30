@@ -2,9 +2,32 @@
   "rules": {
     ".read": false,
     ".write": false,
-    "profiles": {"$uid": {".read": "auth != null", ".write": "auth != null && auth.uid === $uid"}},
-    "onlineUsers": {".read": "auth != null", "$uid": {".write": "auth != null && auth.uid === $uid"}},
-    "callInvites": {"$toUid": {".read": "auth != null", "$inviteId": {".write": "auth != null && (auth.uid === $toUid || newData.child('from').val() === auth.uid || data.child('from').val() === auth.uid)"}}},
-    "callSessions": {"$callId": {"participants": {"$uid": {".read": "auth != null", ".write": "auth != null && auth.uid === $uid"}}}}
+    "profiles": {
+      "$uid": {
+        ".read": "auth != null",
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    },
+    "onlineUsers": {
+      ".read": "auth != null",
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    },
+    "callInvites": {
+      "$toUid": {
+        ".read": "auth != null && (auth.uid === $toUid)",
+        "$inviteId": {
+          ".read": "auth != null && (auth.uid === $toUid || auth.uid === data.child('from').val())",
+          ".write": "auth != null && (auth.uid === $toUid || auth.uid === newData.child('from').val() || auth.uid === data.child('from').val())"
+        }
+      }
+    },
+    "callSessions": {
+      "$callId": {
+        ".read": "auth != null && data.child('members').child(auth.uid).val() === true",
+        ".write": "auth != null && (data.child('members').child(auth.uid).val() === true || newData.child('members').child(auth.uid).val() === true)"
+      }
+    }
   }
 }

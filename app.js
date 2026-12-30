@@ -1,150 +1,389 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import {getDatabase,ref,set,get,onValue,onChildAdded,onChildChanged,onDisconnect,update,remove} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
-import {getAuth,signInAnonymously} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import { getDatabase, ref, set, get, onValue, onChildAdded, onDisconnect, update, remove, push } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+import { getAuth, signInAnonymously } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
-const firebaseConfig={
- apiKey:"AIzaSyAK2IXPwWSIuDpsS8pNYyDa3U4s-CYnDQE",
- authDomain:"photo-965c5.firebaseapp.com",
- databaseURL:"https://photo-965c5-default-rtdb.firebaseio.com",
- projectId:"photo-965c5",
- storageBucket:"photo-965c5.firebasestorage.app",
- messagingSenderId:"255207641333",
- appId:"1:255207641333:web:aacd71bebad652a8e375bc"
+const firebaseConfig = {
+  apiKey: "AIzaSyAK2IXPwWSIuDpsS8pNYyDa3U4s-CYnDQE",
+  authDomain: "photo-965c5.firebaseapp.com",
+  databaseURL: "https://photo-965c5-default-rtdb.firebaseio.com",
+  projectId: "photo-965c5",
+  storageBucket: "photo-965c5.firebasestorage.app",
+  messagingSenderId: "255207641333",
+  appId: "1:255207641333:web:aacd71bebad652a8e375bc"
 };
-const app=initializeApp(firebaseConfig),db=getDatabase(app),auth=getAuth(app);
-const $=id=>document.getElementById(id);
-const FRAME_COUNT=24,MAX_FPS=24;
-const PRESETS=[
- {w:160,h:120,fps:8,q:.28,label:"Low · 160×120 · 8 FPS"},
- {w:320,h:240,fps:12,q:.42,label:"Balanced · 320×240 · 12 FPS"},
- {w:480,h:360,fps:18,q:.48,label:"Good · 480×360 · 18 FPS"},
- {w:640,h:480,fps:MAX_FPS,q:.52,label:"High · 640×480 · 24 FPS"}
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+const auth = getAuth(app);
+const $ = id => document.getElementById(id);
+const QUALITY = [
+  { w: 320, h: 240, fps: 15, bitrate: 350_000, label: "Data saver · 320×240 · 15 FPS" },
+  { w: 640, h: 360, fps: 20, bitrate: 700_000, label: "Balanced · 640×360 · 20 FPS" },
+  { w: 960, h: 540, fps: 24, bitrate: 1_300_000, label: "High · 960×540 · 24 FPS" },
+  { w: 1280, h: 720, fps: 30, bitrate: 2_000_000, label: "HD · 1280×720 · 30 FPS" }
 ];
-let uid=null,myName="",callId=null,peerId=null,peerName="",stream=null,timer=null,frameIndex=0;
-let globalStops=[],callStops=[],profileReady=false,frameBusy=false,activePreset=1,lastNetworkCheck=0,avgWriteMs=0,writeSamples=0;
-let canvas=document.createElement("canvas"),ctx=canvas.getContext("2d",{alpha:false});
-const status=m=>$("status").textContent=m;
-const frameKey=n=>"f"+String(n).padStart(2,"0");
-const sessionPath=()=>`callSessions/${callId}/participants`;
-function setCanvasSize(w,h){canvas.width=w;canvas.height=h;}
-function setProfileUI(){
- $("profileName").textContent=myName;
- $("profileSaved").hidden=!myName;
- $("profileEditor").hidden=!!myName;
- $("editNameBtn").hidden=!myName;
+const rtcConfig = {
+  iceServers: [
+    { urls: "stun:stun.l.google.com:19302" },
+    { urls: "stun:stun1.l.google.com:19302" }
+    // Add your own TURN server here for better connectivity on restrictive networks.
+  ],
+  iceCandidatePoolSize: 10
+};
+
+let uid = null, myName = "", callId = null, peerId = null, peerName = "";
+let localStream = null, peerConnection = null, qualityIndex = 2;
+let globalStops = [], callStops = [], qualityTimer = null, inviteWatchers = new Map();
+let applyingQuality = false, lastQualityChange = 0, pendingIceCandidates = [], remoteDescriptionReady = false;
+const status = message => { $("status").textContent = message; };
+const sessionRef = () => ref(db, `callSessions/${callId}`);
+const stopAll = list => { for (const stop of list.splice(0)) { try { stop(); } catch {} } };
+
+function setProfileUI() {
+  $("profileName").textContent = myName;
+  $("profileSaved").hidden = !myName;
+  $("profileEditor").hidden = !!myName;
+  $("editNameBtn").hidden = !myName;
 }
-async function boot(){
- try{
-  const cred=await signInAnonymously(auth);uid=cred.user.uid;
-  const old=await get(ref(db,`profiles/${uid}/name`));
-  if(old.exists()&&String(old.val()).trim()){
-   myName=String(old.val()).trim();$("displayName").value=myName;setProfileUI();await publishOnline();
-   status(`Welcome back, ${myName}. You are online.`);
-  }else{
-   const cached=localStorage.getItem("silentVideoDisplayName");
-   if(cached){$("displayName").value=cached;}
-   setProfileUI();status("Choose your display name to go online.");
+
+async function boot() {
+  try {
+    const credential = await signInAnonymously(auth);
+    uid = credential.user.uid;
+    const saved = await get(ref(db, `profiles/${uid}/name`));
+    if (saved.exists() && String(saved.val()).trim()) {
+      myName = String(saved.val()).trim();
+      $("displayName").value = myName;
+      setProfileUI();
+      await publishOnline();
+      status(`Welcome back, ${myName}. You are online.`);
+    } else {
+      const cached = localStorage.getItem("silentVideoDisplayName");
+      if (cached) $("displayName").value = cached;
+      setProfileUI();
+      status("Choose a display name to go online.");
+    }
+    watchOnline();
+    watchInvites();
+  } catch (error) {
+    status(`Firebase connection error: ${error.message}`);
   }
-  watchOnline();watchInvites();
- }catch(e){status("Firebase error: "+e.message)}
 }
-async function publishOnline(){
- if(!uid||!myName)return;
- const r=ref(db,`onlineUsers/${uid}`);
- await set(r,{name:myName,online:true,updatedAt:Date.now()});
- await onDisconnect(r).remove();
+
+async function publishOnline() {
+  if (!uid || !myName) return;
+  const presence = ref(db, `onlineUsers/${uid}`);
+  await set(presence, { name: myName, online: true, updatedAt: Date.now() });
+  await onDisconnect(presence).remove();
 }
-async function saveName(){
- const name=$("displayName").value.trim().replace(/\s+/g," ");
- if(!name)return status("Enter your name first.");
- if(!uid)return status("Firebase is connecting.");
- try{
-  await set(ref(db,`profiles/${uid}/name`),name);myName=name;
-  localStorage.setItem("silentVideoDisplayName",name);
-  await publishOnline();setProfileUI();status(`Saved. You are online as ${name}.`);
- }catch(e){status("Save failed: "+e.message)}
+
+async function saveName() {
+  const name = $("displayName").value.trim().replace(/\s+/g, " ");
+  if (!name) return status("Enter your name first.");
+  if (!uid) return status("Firebase is still connecting.");
+  try {
+    await set(ref(db, `profiles/${uid}/name`), name);
+    myName = name;
+    localStorage.setItem("silentVideoDisplayName", name);
+    await publishOnline();
+    setProfileUI();
+    status(`You are online as ${name}.`);
+  } catch (error) { status(`Could not save name: ${error.message}`); }
 }
-function editName(){
- $("displayName").value=myName;$("profileSaved").hidden=true;$("profileEditor").hidden=false;$("editNameBtn").hidden=true;$("displayName").focus();
+
+function editName() {
+  $("displayName").value = myName;
+  $("profileSaved").hidden = true;
+  $("profileEditor").hidden = false;
+  $("editNameBtn").hidden = true;
+  $("displayName").focus();
 }
-function watchOnline(){
- globalStops.push(onValue(ref(db,"onlineUsers"),snap=>{
-  const people=Object.entries(snap.val()||{}).filter(([id,p])=>id!==uid&&p?.online&&p.name);
-  $("onlineCount").textContent=people.length;const list=$("onlineList");list.replaceChildren();
-  if(!people.length){const s=document.createElement("small");s.textContent="No other people online right now.";list.append(s);return;}
-  for(const [id,p] of people){const row=document.createElement("div");row.className="person";const name=document.createElement("b");name.textContent=p.name;const btn=document.createElement("button");btn.textContent="Join";btn.disabled=!myName||!!callId;btn.onclick=()=>invite(id,p.name);row.append(name,btn);list.append(row);}
- }));
+
+function watchOnline() {
+  globalStops.push(onValue(ref(db, "onlineUsers"), snapshot => {
+    const people = Object.entries(snapshot.val() || {}).filter(([id, person]) => id !== uid && person?.online && person.name);
+    $("onlineCount").textContent = people.length;
+    const list = $("onlineList");
+    list.replaceChildren();
+    if (!people.length) {
+      const note = document.createElement("small");
+      note.textContent = "No other people online right now.";
+      list.append(note);
+      return;
+    }
+    for (const [id, person] of people) {
+      const row = document.createElement("div"); row.className = "person";
+      const name = document.createElement("b"); name.textContent = person.name;
+      const button = document.createElement("button"); button.textContent = "Video call";
+      button.disabled = !myName || !!callId;
+      button.onclick = () => invite(id, person.name);
+      row.append(name, button); list.append(row);
+    }
+  }));
 }
-async function invite(target,name){
- if(!myName)return status("Save your name first.");if(callId)return status("Leave your current call first.");
- const id=`${uid}_${target}_${Date.now().toString(36)}`,r=ref(db,`callInvites/${target}/${id}`);
- try{
-  await set(r,{from:uid,fromName:myName,callId:id,state:"ringing",createdAt:Date.now()});status(`Calling ${name}…`);
-  let stop;stop=onValue(r,async snap=>{const v=snap.val();if(v?.state==="accepted"){stop();await enterCall(id,target,name);await remove(r)}if(v?.state==="declined"){stop();await remove(r);status(`${name} declined.`)}});globalStops.push(stop);
-  setTimeout(async()=>{const s=await get(r);if(s.exists()&&s.val().state==="ringing"){await remove(r);status(`${name} did not answer.`)}},30000);
- }catch(e){status("Invite failed: "+e.message)}
+
+async function invite(targetId, targetName) {
+  if (!myName) return status("Save your name first.");
+  if (callId) return status("End your current call first.");
+  const id = `${uid}_${targetId}_${Date.now().toString(36)}`;
+  const inviteRef = ref(db, `callInvites/${targetId}/${id}`);
+  try {
+    await set(inviteRef, { from: uid, fromName: myName, callId: id, state: "ringing", createdAt: Date.now() });
+    status(`Calling ${targetName}…`);
+    let stop;
+    stop = onValue(inviteRef, async snapshot => {
+      const inviteData = snapshot.val();
+      if (!inviteData) return;
+      if (inviteData.state === "accepted") {
+        stop?.(); inviteWatchers.delete(id);
+        await enterCall(id, targetId, targetName, true);
+        await remove(inviteRef);
+      } else if (inviteData.state === "declined") {
+        stop?.(); inviteWatchers.delete(id);
+        await remove(inviteRef); status(`${targetName} declined the call.`);
+      }
+    });
+    inviteWatchers.set(id, stop);
+    setTimeout(async () => {
+      const current = await get(inviteRef);
+      if (current.exists() && current.val().state === "ringing") {
+        await remove(inviteRef); stop?.(); inviteWatchers.delete(id);
+        status(`${targetName} did not answer.`);
+      }
+    }, 35_000);
+  } catch (error) { status(`Call invite failed: ${error.message}`); }
 }
-function watchInvites(){
- globalStops.push(onChildAdded(ref(db,`callInvites/${uid}`),async snap=>{
-  const v=snap.val();if(!v||v.state!=="ringing"||callId)return;
-  if(confirm(`${v.fromName||"Someone"} invites you to a silent video call. Accept?`)){await update(ref(db,`callInvites/${uid}/${snap.key}`),{state:"accepted"});await enterCall(v.callId,v.from,v.fromName||"Caller");}
-  else await update(ref(db,`callInvites/${uid}/${snap.key}`),{state:"declined"});
- }));
+
+function watchInvites() {
+  globalStops.push(onChildAdded(ref(db, `callInvites/${uid}`), async snapshot => {
+    const inviteData = snapshot.val();
+    if (!inviteData || inviteData.state !== "ringing" || callId) return;
+    const accepted = window.confirm(`${inviteData.fromName || "Someone"} is calling. Accept the silent video call?`);
+    const inviteRef = ref(db, `callInvites/${uid}/${snapshot.key}`);
+    if (accepted) {
+      await update(inviteRef, { state: "accepted" });
+      await enterCall(inviteData.callId, inviteData.from, inviteData.fromName || "Caller", false);
+    } else {
+      await update(inviteRef, { state: "declined" });
+    }
+  }));
 }
-function networkPreset(){
- const net=navigator.connection||navigator.mozConnection||navigator.webkitConnection;
- const down=Number(net?.downlink)||0,rtt=Number(net?.rtt)||0;
- let score=1;
- if(down>=8&&rtt<120)score=3;else if(down>=3&&rtt<250)score=2;else if(down>0&&down<1.2||rtt>500)score=0;
- if(writeSamples>=3&&avgWriteMs>850)score=Math.max(0,score-2);
- else if(writeSamples>=3&&avgWriteMs>450)score=Math.max(0,score-1);
- else if(writeSamples>=4&&avgWriteMs<130&&down>=5)score=Math.min(3,score+1);
- return score;
+
+function createPeerConnection() {
+  const pc = new RTCPeerConnection(rtcConfig);
+  pc.onicecandidate = event => {
+    if (!event.candidate || !callId) return;
+    const candidateRef = push(ref(db, `callSessions/${callId}/candidates/${uid}`));
+    set(candidateRef, event.candidate.toJSON()).catch(error => status(`ICE signalling error: ${error.message}`));
+  };
+  pc.ontrack = event => {
+    const remoteVideo = $("remotePreview");
+    if (event.streams?.[0]) remoteVideo.srcObject = event.streams[0];
+    remoteVideo.play().catch(() => {});
+  };
+  pc.onconnectionstatechange = () => {
+    const state = pc.connectionState;
+    if (state === "connected") status(`Connected to ${peerName}. Camera on, microphone off.`);
+    if (state === "disconnected") status("Connection interrupted. Trying to reconnect…");
+    if (state === "failed") status("Connection failed. A TURN relay may be required on this network.");
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (pc.iceConnectionState === "failed") pc.restartIce();
+  };
+  return pc;
 }
-async function applyAdaptiveQuality(force=false){
- if(!stream)return;
- const next=networkPreset();if(!force&&next===activePreset)return;
- activePreset=next;const p=PRESETS[next],track=stream.getVideoTracks()[0];
- try{await track.applyConstraints({width:{ideal:p.w},height:{ideal:p.h},frameRate:{ideal:p.fps,max:p.fps}})}catch{}
- const settings=track.getSettings();const w=Math.min(settings.width||p.w,p.w),h=Math.min(settings.height||p.h,p.h);
- setCanvasSize(w,h);if(timer)clearInterval(timer);timer=setInterval(sendFrame,1000/p.fps);
- $("qualityInfo").textContent=`Adaptive quality: ${p.label} · camera ${w}×${h}`;
+
+async function enterCall(id, otherId, otherName, isCaller) {
+  if (callId) return;
+  callId = id; peerId = otherId; peerName = otherName;
+  pendingIceCandidates = []; remoteDescriptionReady = false;
+  $("leaveBtn").disabled = false;
+  $("remoteTag").textContent = `${peerName} · connecting`;
+  try {
+    const initial = QUALITY[2];
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: initial.w }, height: { ideal: initial.h },
+        frameRate: { ideal: initial.fps, max: 30 }, facingMode: "user"
+      },
+      audio: false
+    });
+    $("localPreview").srcObject = localStream;
+    await $("localPreview").play();
+
+    const root = ref(db, `callSessions/${callId}`);
+    if (isCaller) {
+      await set(root, { members: { [uid]: true, [peerId]: true }, createdAt: Date.now(), state: "active" });
+    } else {
+      await update(root, { [`members/${uid}`]: true, [`members/${peerId}`]: true, state: "active" });
+    }
+    await onDisconnect(ref(db, `callSessions/${callId}/members/${uid}`)).remove();
+
+    peerConnection = createPeerConnection();
+    for (const track of localStream.getTracks()) {
+      const sender = peerConnection.addTrack(track, localStream);
+      if (track.kind === "video") {
+        const params = sender.getParameters();
+        params.encodings = params.encodings?.length ? params.encodings : [{}];
+        params.encodings[0].maxBitrate = initial.bitrate;
+        params.encodings[0].maxFramerate = initial.fps;
+        params.degradationPreference = "balanced";
+        await sender.setParameters(params).catch(() => {});
+      }
+    }
+
+    const remoteCandidates = ref(db, `callSessions/${callId}/candidates/${peerId}`);
+    callStops.push(onChildAdded(remoteCandidates, async snapshot => {
+      const candidate = snapshot.val();
+      if (!candidate) return;
+      if (!remoteDescriptionReady) { pendingIceCandidates.push(candidate); return; }
+      try { await peerConnection?.addIceCandidate(new RTCIceCandidate(candidate)); }
+      catch (error) { console.warn("ICE candidate could not be added", error); }
+    }));
+    callStops.push(onValue(ref(db, `callSessions/${callId}/state`), snapshot => {
+      if (snapshot.val() === "ended" && callId) leaveCall(false);
+    }));
+
+    if (isCaller) {
+      const offer = await peerConnection.createOffer();
+      await peerConnection.setLocalDescription(offer);
+      await set(ref(db, `callSessions/${callId}/offer`), { type: offer.type, sdp: offer.sdp });
+      callStops.push(onValue(ref(db, `callSessions/${callId}/answer`), async snapshot => {
+        const answer = snapshot.val();
+        if (answer && peerConnection?.signalingState === "have-local-offer") {
+          await peerConnection.setRemoteDescription(new RTCSessionDescription(answer));
+          remoteDescriptionReady = true;
+          for (const candidate of pendingIceCandidates.splice(0)) {
+            try { await peerConnection.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
+          }
+        }
+      }));
+    } else {
+      callStops.push(onValue(ref(db, `callSessions/${callId}/offer`), async snapshot => {
+        const offer = snapshot.val();
+        if (offer && peerConnection?.signalingState === "stable") {
+          await peerConnection.setRemoteDescription(new RTCSessionDescription(offer));
+          remoteDescriptionReady = true;
+          for (const candidate of pendingIceCandidates.splice(0)) {
+            try { await peerConnection.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
+          }
+          const answer = await peerConnection.createAnswer();
+          await peerConnection.setLocalDescription(answer);
+          await set(ref(db, `callSessions/${callId}/answer`), { type: answer.type, sdp: answer.sdp });
+        }
+      }));
+    }
+
+    qualityIndex = 2;
+    await applyQuality(qualityIndex, true);
+    qualityTimer = setInterval(monitorConnection, 4000);
+    status(`Calling ${peerName}…`);
+  } catch (error) {
+    status(`Camera/call error: ${error.message}`);
+    await leaveCall(true);
+  }
 }
-async function enterCall(id,otherId,otherName){
- if(callId)return;callId=id;peerId=otherId;peerName=otherName;
- try{
-  const start=PRESETS[1];stream=await navigator.mediaDevices.getUserMedia({video:{width:{ideal:start.w},height:{ideal:start.h},frameRate:{ideal:start.fps,max:start.fps}},audio:false});
-  $("localPreview").srcObject=stream;await $("localPreview").play();
-  const mine=ref(db,`${sessionPath()}/${uid}`);await set(mine,{name:myName,joinedAt:Date.now(),audio:false,video:true});await onDisconnect(mine).remove();
-  const remote=ref(db,`${sessionPath()}/${peerId}/Main1`);
-  callStops.push(onChildAdded(remote,s=>showFrame(s.val())));callStops.push(onChildChanged(remote,s=>showFrame(s.val())));
-  activePreset=1;await applyAdaptiveQuality(true);
-  lastNetworkCheck=setInterval(()=>applyAdaptiveQuality(),10000);
-  $("leaveBtn").disabled=false;$("remoteTag").textContent=peerName+" · silent";
-  status(`Connected with ${peerName}. Microphone is off.`);
- }catch(e){status("Camera/call error: "+e.message);await leaveCall()}
+
+async function applyQuality(index, force = false) {
+  if (!localStream || applyingQuality) return;
+  if (!force && index === qualityIndex) return;
+  applyingQuality = true;
+  try {
+    const preset = QUALITY[index];
+    const track = localStream.getVideoTracks()[0];
+    await track.applyConstraints({
+      width: { ideal: preset.w }, height: { ideal: preset.h },
+      frameRate: { ideal: preset.fps, max: preset.fps }
+    });
+    const sender = peerConnection?.getSenders().find(item => item.track?.kind === "video");
+    if (sender) {
+      const params = sender.getParameters();
+      params.encodings = params.encodings?.length ? params.encodings : [{}];
+      params.encodings[0].maxBitrate = preset.bitrate;
+      params.encodings[0].maxFramerate = preset.fps;
+      params.degradationPreference = "balanced";
+      await sender.setParameters(params).catch(() => {});
+    }
+    qualityIndex = index;
+    const settings = track.getSettings();
+    $("qualityInfo").textContent = `${preset.label} · actual ${settings.width || "?"}×${settings.height || "?"} · ${settings.frameRate || "?"} FPS`;
+  } catch (error) {
+    console.warn("Adaptive quality change failed", error);
+  } finally { applyingQuality = false; }
 }
-function drawCover(video,w,h){
- const vw=video.videoWidth||w,vh=video.videoHeight||h,scale=Math.max(w/vw,h/vh),sw=w/scale,sh=h/scale,sx=(vw-sw)/2,sy=(vh-sh)/2;
- ctx.save();ctx.translate(w,0);ctx.scale(-1,1);ctx.drawImage(video,sx,sy,sw,sh,0,0,w,h);ctx.restore();
+
+async function monitorConnection() {
+  if (!peerConnection || peerConnection.connectionState === "closed") return;
+  let rtt = 0, loss = 0, available = 0;
+  try {
+    const stats = await peerConnection.getStats();
+    stats.forEach(report => {
+      if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
+        rtt = (report.currentRoundTripTime || 0) * 1000;
+        available = report.availableOutgoingBitrate || 0;
+      }
+      if (report.type === "remote-inbound-rtp" && report.kind === "video") {
+        const received = report.packetsReceived || 0;
+        const lost = report.packetsLost || 0;
+        loss = received + lost > 0 ? lost / (received + lost) : 0;
+        if (!rtt && report.roundTripTime) rtt = report.roundTripTime * 1000;
+      }
+    });
+  } catch {}
+  const net = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  const downlink = Number(net?.downlink) || 0;
+  let next = 2;
+  if ((rtt > 550) || loss > 0.12 || (downlink > 0 && downlink < 0.8) || (available > 0 && available < 300_000)) next = 0;
+  else if ((rtt > 300) || loss > 0.07 || (downlink > 0 && downlink < 2) || (available > 0 && available < 650_000)) next = 1;
+  else if (rtt < 100 && loss < 0.025 && (downlink >= 8 || available > 2_000_000)) next = 3;
+  else next = 2;
+  const now = Date.now();
+  if (next !== qualityIndex && now - lastQualityChange > 12_000) {
+    lastQualityChange = now;
+    await applyQuality(next);
+  }
+  const rttText = rtt ? `${Math.round(rtt)} ms` : "measuring";
+  $("networkInfo").textContent = `Network: ${rttText} RTT · ${Math.round(loss * 100)}% packet loss`;
 }
-async function sendFrame(){
- const video=$("localPreview");if(frameBusy||!stream||!callId||video.readyState<2)return;frameBusy=true;
- try{
-  const w=canvas.width,h=canvas.height;drawCover(video,w,h);
-  const data=canvas.toDataURL("image/jpeg",PRESETS[activePreset].q),key=frameKey(frameIndex);frameIndex=(frameIndex+1)%FRAME_COUNT;
-  const started=performance.now();await set(ref(db,`${sessionPath()}/${uid}/Main1/${key}`),data);
-  const elapsed=performance.now()-started;avgWriteMs=writeSamples?avgWriteMs*.7+elapsed*.3:elapsed;writeSamples++;
- }catch(e){status("Network sending issue: "+e.message)}finally{frameBusy=false;}
+
+async function leaveCall(notifyPeer = true) {
+  const oldCallId = callId;
+  if (qualityTimer) clearInterval(qualityTimer);
+  qualityTimer = null;
+  stopAll(callStops);
+  if (notifyPeer && oldCallId && uid) {
+    try { await update(ref(db, `callSessions/${oldCallId}`), { state: "ended", endedBy: uid, endedAt: Date.now() }); }
+    catch {}
+  }
+  if (peerConnection) {
+    peerConnection.ontrack = null;
+    peerConnection.onicecandidate = null;
+    peerConnection.close();
+  }
+  peerConnection = null;
+  if (localStream) localStream.getTracks().forEach(track => track.stop());
+  localStream = null;
+  $("localPreview").srcObject = null;
+  $("remotePreview").srcObject = null;
+  $("remoteTag").textContent = "Remote · waiting";
+  if (oldCallId && uid) {
+    try { await remove(ref(db, `callSessions/${oldCallId}/members/${uid}`)); } catch {}
+  }
+  callId = null; peerId = null; peerName = "";
+  pendingIceCandidates = []; remoteDescriptionReady = false;
+  $("leaveBtn").disabled = true;
+  $("qualityInfo").textContent = "Adaptive video quality: waiting for a call";
+  $("networkInfo").textContent = "Network: waiting";
+  status("Call ended. You remain online.");
 }
-function showFrame(data){if(typeof data==="string"&&data.startsWith("data:image/"))$("remotePreview").src=data}
-async function leaveCall(){
- if(timer)clearInterval(timer);timer=null;if(lastNetworkCheck)clearInterval(lastNetworkCheck);lastNetworkCheck=0;
- if(stream)stream.getTracks().forEach(t=>t.stop());stream=null;$("localPreview").srcObject=null;$("remotePreview").removeAttribute("src");$("remoteTag").textContent="Remote · waiting";
- for(const stop of callStops.splice(0)){try{stop()}catch{}}
- if(callId&&uid)try{await remove(ref(db,`${sessionPath()}/${uid}`))}catch{}
- callId=null;peerId=null;peerName="";$("leaveBtn").disabled=true;$("qualityInfo").textContent="Adaptive quality: waiting for a call";status("Call ended. You remain online.");
-}
-$("saveNameBtn").onclick=saveName;$("editNameBtn").onclick=editName;$("leaveBtn").onclick=leaveCall;
-window.addEventListener("beforeunload",()=>{if(timer)clearInterval(timer);if(lastNetworkCheck)clearInterval(lastNetworkCheck);if(stream)stream.getTracks().forEach(t=>t.stop())});
+
+$("saveNameBtn").onclick = saveName;
+$("editNameBtn").onclick = editName;
+$("leaveBtn").onclick = () => leaveCall(true);
+$("displayName").addEventListener("keydown", event => { if (event.key === "Enter") saveName(); });
+window.addEventListener("beforeunload", () => {
+  if (qualityTimer) clearInterval(qualityTimer);
+  if (localStream) localStream.getTracks().forEach(track => track.stop());
+  if (peerConnection) peerConnection.close();
+});
 boot();
