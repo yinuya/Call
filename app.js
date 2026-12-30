@@ -42,6 +42,54 @@ const status = message => { $("status").textContent = message; };
 const sessionRef = () => ref(db, `callSessions/${callId}`);
 const stopAll = list => { for (const stop of list.splice(0)) { try { stop(); } catch {} } };
 
+let installPrompt = null;
+let serviceWorkerRegistration = null;
+function notify(title, body, tag = "silent-video") {
+  if (Notification.permission !== "granted") return;
+  const options = { body, icon: "./icon.svg", badge: "./icon.svg", tag, renotify: true, data: { url: "./" } };
+  if (serviceWorkerRegistration?.showNotification) {
+    serviceWorkerRegistration.showNotification(title, options).catch(() => {
+      try { new Notification(title, options); } catch {}
+    });
+  } else {
+    try { new Notification(title, options); } catch {}
+  }
+}
+async function setupPWA() {
+  if ("serviceWorker" in navigator && location.protocol === "https:") {
+    try { serviceWorkerRegistration = await navigator.serviceWorker.register("./sw.js"); }
+    catch (error) { console.warn("Service worker registration failed", error); }
+  }
+}
+window.addEventListener("beforeinstallprompt", event => {
+  event.preventDefault();
+  installPrompt = event;
+  $("installBtn").hidden = false;
+});
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  $("installBtn").hidden = true;
+  $("appHint").textContent = "Silent Video Connect is installed.";
+});
+$("installBtn").addEventListener("click", async () => {
+  if (!installPrompt) {
+    status("In Chrome, open ⋮ menu → Add to Home screen or Install app.");
+    return;
+  }
+  installPrompt.prompt();
+  await installPrompt.userChoice;
+  installPrompt = null;
+  $("installBtn").hidden = true;
+});
+$("notifyBtn").addEventListener("click", async () => {
+  if (!("Notification" in window)) return status("This browser does not support notifications.");
+  const permission = await Notification.requestPermission();
+  $("notifyBtn").textContent = permission === "granted" ? "Notifications enabled" : "Enable notifications";
+  status(permission === "granted" ? "Call notifications enabled." : "Notification permission was not granted.");
+});
+setupPWA();
+
+
 function setProfileUI() {
   $("profileName").textContent = myName;
   $("profileSaved").hidden = !myName;
@@ -139,6 +187,7 @@ async function invite(targetId, targetName) {
       if (!inviteData) return;
       if (inviteData.state === "accepted") {
         stop?.(); inviteWatchers.delete(id);
+        notify("Call accepted", `${targetName} accepted your video call.`, `accepted-${id}`);
         await enterCall(id, targetId, targetName, true);
         await remove(inviteRef);
       } else if (inviteData.state === "declined") {
@@ -161,13 +210,16 @@ function watchInvites() {
   globalStops.push(onChildAdded(ref(db, `callInvites/${uid}`), async snapshot => {
     const inviteData = snapshot.val();
     if (!inviteData || inviteData.state !== "ringing" || callId) return;
+    notify("Incoming video call", `${inviteData.fromName || "Someone"} is calling you. Open Silent Video Connect to answer.`, `incoming-${snapshot.key}`);
     const accepted = window.confirm(`${inviteData.fromName || "Someone"} is calling. Accept the silent video call?`);
     const inviteRef = ref(db, `callInvites/${uid}/${snapshot.key}`);
     if (accepted) {
-      await update(inviteRef, { state: "accepted" });
+      await update(inviteRef, { state: "accepted", acceptedAt: Date.now() });
+      notify("Call accepted", `You accepted ${inviteData.fromName || "the caller"}'s call.`, `accepted-${snapshot.key}`);
       await enterCall(inviteData.callId, inviteData.from, inviteData.fromName || "Caller", false);
     } else {
-      await update(inviteRef, { state: "declined" });
+      await update(inviteRef, { state: "declined", declinedAt: Date.now() });
+      notify("Call declined", `You declined ${inviteData.fromName || "the caller"}'s call.`, `declined-${snapshot.key}`);
     }
   }));
 }
@@ -212,6 +264,7 @@ function createPeerConnection() {
   pc.onconnectionstatechange = () => {
     const state = pc.connectionState;
     if (state === "connected") {
+      notify("Video call connected", `You are now connected to ${peerName}.`, `connected-${callId}`);
       status(`Connected to ${peerName}. Camera on, microphone off.`);
       if (!remoteTrackSeen) $("remoteTag").textContent = `${peerName} · connected, waiting for video`;
     }
@@ -487,6 +540,7 @@ async function leaveCall(notifyPeer = true) {
   $("qualityInfo").textContent = "Adaptive video quality: waiting for a call";
   $("networkInfo").textContent = "Network: waiting";
   status("Call ended. You remain online.");
+  notify("Call ended", "Your video call has ended.", `ended-${oldCallId || Date.now()}`);
 }
 
 $("saveNameBtn").onclick = saveName;

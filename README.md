@@ -35,3 +35,13 @@ This is a WebRTC implementation and is substantially more suitable for real-time
 - Review the RTDB rules before public deployment. These rules are a practical starting point for the included data model, not a complete abuse-prevention system.
 - Anonymous accounts can be recreated. For a public service, add rate limiting, abuse reporting, account lifecycle controls and server-issued TURN credentials.
 - Firebase signalling data is not end-to-end identity verification. Only accept calls from people you recognize.
+
+
+## Chrome install shortcut and call notifications
+- Publish on HTTPS (for example GitHub Pages). Open the site in Chrome.
+- Tap **Enable notifications** and allow notifications.
+- Use **Install app** when Chrome offers it. If the button is not shown, open Chrome ⋮ → **Install app** or **Add to Home screen**.
+- The app includes a web app manifest, icon and service worker for installation/offline shell caching.
+- Notifications are shown for incoming calls while the page is active, outgoing-call acceptance, accepted/declined calls, connection and call end.
+- Browser limitation: this web app cannot reliably receive incoming-call notifications after Chrome has fully closed or when the page is suspended. True background/push incoming-call alerts need Firebase Cloud Messaging plus a trusted server that sends push messages.
+- On Android, notification permission and Chrome site notification settings must be enabled. iOS support and install prompts differ by browser/version.
