@@ -1,4 +1,6 @@
-# Silent Video Connect — WebRTC edition
+# Silent Video Connect — New standalone WebRTC edition
+
+This is a **separate, standalone website package**. It does not require replacing files in an existing website; publish it as its own new site or deploy it to a separate folder/domain.
 
 A camera-only, peer-to-peer video-call website. Firebase Realtime Database is used for anonymous sign-in, saved display names, online presence, invitations and WebRTC signalling. Video frames are **not** uploaded to Firebase as Base64 images.
 
@@ -8,6 +10,7 @@ A camera-only, peer-to-peer video-call website. Firebase Realtime Database is us
 - Live online list and call invitation/accept/decline flow; no room code.
 - WebRTC peer-to-peer video with camera only. The app never requests microphone access (`audio: false`).
 - Adaptive camera resolution, frame rate and sender bitrate using WebRTC connection statistics and browser network estimates.
+- More robust network-stat detection: reads the selected ICE candidate pair via transport stats, uses RTP counter deltas for packet loss, and displays “measuring” until valid samples exist instead of falsely showing 0%.
 - Quality profiles from 320×240/15 FPS to 1280×720/30 FPS. Actual quality is negotiated by the browser and hardware.
 - Responsive video elements use `object-fit: cover`; local preview is mirrored without stretching.
 - Firebase handles signalling only; media flows through WebRTC.
@@ -17,6 +20,9 @@ A camera-only, peer-to-peer video-call website. Firebase Realtime Database is us
 2. Create/enable Realtime Database and publish `database.rules.json`.
 3. Serve this folder on HTTPS (or localhost). Camera APIs are not available on ordinary insecure HTTP origins.
 4. Open the site on two devices/browsers, enter a name on each, then press **Video call** next to the other person.
+
+## Network status troubleshooting
+The network indicator may initially show “measuring RTT · measuring packet loss” while ICE and RTP statistics are being established. It updates when the browser exposes valid selected-candidate-pair and video RTP statistics. Some browsers do not expose all fields; in that case the app keeps the unavailable metric as “measuring” rather than reporting a misleading zero.
 
 ## TURN server (important)
 The app currently includes public STUN servers. STUN can establish direct peer-to-peer connections, but it cannot relay media when both networks prevent direct connectivity. For dependable connectivity across carrier NATs, office/school Wi-Fi and restrictive firewalls, configure a TURN service and add its `urls`, `username`, and `credential` to `rtcConfig.iceServers` in `app.js`. Use a reputable managed TURN provider or your own properly secured coturn deployment. Never publish permanent TURN credentials in a public repository; use short-lived credentials from a backend.

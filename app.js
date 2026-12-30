@@ -35,6 +35,7 @@ let uid = null, myName = "", callId = null, peerId = null, peerName = "";
 let localStream = null, peerConnection = null, qualityIndex = 2;
 let globalStops = [], callStops = [], qualityTimer = null, inviteWatchers = new Map();
 let applyingQuality = false, lastQualityChange = 0, pendingIceCandidates = [], remoteDescriptionReady = false;
+let previousRtpCounters = new Map();
 const status = message => { $("status").textContent = message; };
 const sessionRef = () => ref(db, `callSessions/${callId}`);
 const stopAll = list => { for (const stop of list.splice(0)) { try { stop(); } catch {} } };
@@ -196,7 +197,7 @@ function createPeerConnection() {
 async function enterCall(id, otherId, otherName, isCaller) {
   if (callId) return;
   callId = id; peerId = otherId; peerName = otherName;
-  pendingIceCandidates = []; remoteDescriptionReady = false;
+  pendingIceCandidates = []; remoteDescriptionReady = false; previousRtpCounters.clear();
   $("leaveBtn").disabled = false;
   $("remoteTag").textContent = `${peerName} · connecting`;
   try {
@@ -313,39 +314,98 @@ async function applyQuality(index, force = false) {
 }
 
 async function monitorConnection() {
-  if (!peerConnection || peerConnection.connectionState === "closed") return;
-  let rtt = 0, loss = 0, available = 0;
+  const pc = peerConnection;
+  if (!pc || pc.connectionState === "closed") return;
+
+  let rttMs = null;
+  let lossPercent = null;
+  let available = null;
   try {
-    const stats = await peerConnection.getStats();
-    stats.forEach(report => {
-      if (report.type === "candidate-pair" && report.state === "succeeded" && report.nominated) {
-        rtt = (report.currentRoundTripTime || 0) * 1000;
-        available = report.availableOutgoingBitrate || 0;
+    const stats = await pc.getStats();
+    const reports = [];
+    stats.forEach(report => reports.push(report));
+
+    // The selected pair is exposed through transport.selectedCandidatePairId
+    // in modern browsers. Older browsers may expose selected/nominated flags.
+    let selectedPair = null;
+    for (const report of reports) {
+      if (report.type === "transport" && report.selectedCandidatePairId) {
+        selectedPair = stats.get(report.selectedCandidatePairId) || null;
+        if (selectedPair) break;
       }
-      if (report.type === "remote-inbound-rtp" && report.kind === "video") {
-        const received = report.packetsReceived || 0;
-        const lost = report.packetsLost || 0;
-        loss = received + lost > 0 ? lost / (received + lost) : 0;
-        if (!rtt && report.roundTripTime) rtt = report.roundTripTime * 1000;
+    }
+    if (!selectedPair) {
+      selectedPair = reports.find(report => report.type === "candidate-pair" &&
+        (report.selected === true || (report.state === "succeeded" && report.nominated === true))) || null;
+    }
+    if (selectedPair) {
+      if (Number.isFinite(selectedPair.currentRoundTripTime)) {
+        rttMs = selectedPair.currentRoundTripTime * 1000;
       }
-    });
-  } catch {}
+      if (Number.isFinite(selectedPair.availableOutgoingBitrate)) {
+        available = selectedPair.availableOutgoingBitrate;
+      }
+    }
+
+    // Prefer the receiver's remote-inbound RTP report for video loss.
+    // Use counter deltas, not lifetime totals, so the percentage reflects
+    // current network behaviour. A first sample is deliberately "measuring".
+    const inbound = reports.filter(report => report.type === "remote-inbound-rtp" &&
+      (report.kind === "video" || report.mediaType === "video"));
+    if (inbound.length) {
+      let receivedDelta = 0, lostDelta = 0, hasDelta = false;
+      for (const report of inbound) {
+        if (!Number.isFinite(report.packetsReceived) || !Number.isFinite(report.packetsLost)) continue;
+        const key = report.id;
+        const previous = previousRtpCounters.get(key);
+        previousRtpCounters.set(key, {
+          received: report.packetsReceived,
+          lost: report.packetsLost
+        });
+        if (previous) {
+          const received = Math.max(0, report.packetsReceived - previous.received);
+          const lost = Math.max(0, report.packetsLost - previous.lost);
+          receivedDelta += received;
+          lostDelta += lost;
+          hasDelta = true;
+        }
+        if (rttMs === null && Number.isFinite(report.roundTripTime)) {
+          rttMs = report.roundTripTime * 1000;
+        }
+      }
+      if (hasDelta && receivedDelta + lostDelta > 0) {
+        lossPercent = (lostDelta / (receivedDelta + lostDelta)) * 100;
+      } else if (hasDelta) {
+        lossPercent = 0;
+      }
+    }
+  } catch (error) {
+    console.debug("WebRTC network stats not available yet", error);
+  }
+
+  // Browser network estimates are supplementary; they are not universally supported.
   const net = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
-  const downlink = Number(net?.downlink) || 0;
-  let next = 2;
-  if ((rtt > 550) || loss > 0.12 || (downlink > 0 && downlink < 0.8) || (available > 0 && available < 300_000)) next = 0;
-  else if ((rtt > 300) || loss > 0.07 || (downlink > 0 && downlink < 2) || (available > 0 && available < 650_000)) next = 1;
-  else if (rtt < 100 && loss < 0.025 && (downlink >= 8 || available > 2_000_000)) next = 3;
-  else next = 2;
+  const downlink = Number(net?.downlink) || null;
+  let next = qualityIndex;
+  const measuredLoss = lossPercent !== null;
+  if ((rttMs !== null && rttMs > 550) || (measuredLoss && lossPercent > 12) ||
+      (downlink !== null && downlink < 0.8) || (available !== null && available < 300_000)) next = 0;
+  else if ((rttMs !== null && rttMs > 300) || (measuredLoss && lossPercent > 7) ||
+      (downlink !== null && downlink < 2) || (available !== null && available < 650_000)) next = 1;
+  else if (rttMs !== null && rttMs < 100 && (!measuredLoss || lossPercent < 2.5) &&
+      ((downlink !== null && downlink >= 8) || (available !== null && available > 2_000_000))) next = 3;
+  else if (rttMs !== null || downlink !== null || available !== null) next = 2;
+
   const now = Date.now();
   if (next !== qualityIndex && now - lastQualityChange > 12_000) {
     lastQualityChange = now;
     await applyQuality(next);
   }
-  const rttText = rtt ? `${Math.round(rtt)} ms` : "measuring";
-  $("networkInfo").textContent = `Network: ${rttText} RTT · ${Math.round(loss * 100)}% packet loss`;
-}
 
+  const rttText = rttMs === null ? "measuring RTT" : `${Math.round(rttMs)} ms RTT`;
+  const lossText = lossPercent === null ? "measuring packet loss" : `${lossPercent.toFixed(1)}% packet loss`;
+  $("networkInfo").textContent = `Network: ${rttText} · ${lossText}`;
+}
 async function leaveCall(notifyPeer = true) {
   const oldCallId = callId;
   if (qualityTimer) clearInterval(qualityTimer);
@@ -370,7 +430,7 @@ async function leaveCall(notifyPeer = true) {
     try { await remove(ref(db, `callSessions/${oldCallId}/members/${uid}`)); } catch {}
   }
   callId = null; peerId = null; peerName = "";
-  pendingIceCandidates = []; remoteDescriptionReady = false;
+  pendingIceCandidates = []; remoteDescriptionReady = false; previousRtpCounters.clear();
   $("leaveBtn").disabled = true;
   $("qualityInfo").textContent = "Adaptive video quality: waiting for a call";
   $("networkInfo").textContent = "Network: waiting";
