@@ -10,7 +10,7 @@
 ## Quality profile
 - 320 × 240 resolution
 - JPEG quality 0.48
-- Target 8 FPS
+- Target 24 FPS (device and network dependent)
 - 24 rotating frame slots
 
 ## Setup
@@ -21,4 +21,5 @@
 5. Open on two devices, save names, then use Join.
 
 ## Important
+The 24 FPS setting is a target, not a guarantee. Firebase Realtime Database may not sustain this update rate reliably, especially on slower networks or devices.
 This is a demonstration. Firebase RTDB is not a video transport service; Base64 frames create substantial writes, bandwidth, latency and possible billing. WebRTC is recommended for production video calls. The included rules are a starting point and should be hardened before public deployment.

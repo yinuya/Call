@@ -13,7 +13,7 @@ const firebaseConfig={
 };
 const app=initializeApp(firebaseConfig),db=getDatabase(app),auth=getAuth(app);
 const $=id=>document.getElementById(id);
-const WIDTH=320,HEIGHT=240,JPEG_QUALITY=0.48,FPS=8,FRAME_COUNT=24;
+const WIDTH=320,HEIGHT=240,JPEG_QUALITY=0.48,FPS=24,FRAME_COUNT=24;
 let uid=null,myName="",callId=null,peerId=null,peerName="",stream=null,timer=null,frameIndex=0;
 let listeners=[];
 const canvas=document.createElement("canvas");canvas.width=WIDTH;canvas.height=HEIGHT;
