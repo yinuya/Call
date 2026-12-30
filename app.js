@@ -33,6 +33,8 @@ const rtcConfig = {
 
 let uid = null, myName = "", callId = null, peerId = null, peerName = "";
 let localStream = null, peerConnection = null, qualityIndex = 2;
+let callMode = "direct", groupHostUid = null, onlinePeople = [], activeIncoming = null;
+const groupPeers = new Map(), groupPeerStops = new Map(), groupPendingIce = new Map(), groupRemoteReady = new Set();
 let globalStops = [], callStops = [], qualityTimer = null, inviteWatchers = new Map();
 let applyingQuality = false, lastQualityChange = 0, pendingIceCandidates = [], remoteDescriptionReady = false;
 let previousRtpCounters = new Map();
@@ -42,52 +44,56 @@ const status = message => { $("status").textContent = message; };
 const sessionRef = () => ref(db, `callSessions/${callId}`);
 const stopAll = list => { for (const stop of list.splice(0)) { try { stop(); } catch {} } };
 
-let installPrompt = null;
-let serviceWorkerRegistration = null;
-function notify(title, body, tag = "silent-video") {
-  if (Notification.permission !== "granted") return;
-  const options = { body, icon: "./icon.svg", badge: "./icon.svg", tag, renotify: true, data: { url: "./" } };
-  if (serviceWorkerRegistration?.showNotification) {
-    serviceWorkerRegistration.showNotification(title, options).catch(() => {
-      try { new Notification(title, options); } catch {}
-    });
-  } else {
-    try { new Notification(title, options); } catch {}
-  }
+// Notifications are owned by the Android host app. The website never requests
+// browser notification permission and never creates browser notifications.
+function showNativeIncoming(inviteId, inviteData) {
+  const caller = inviteData.fromName || "Someone";
+  const group = inviteData.type === "group";
+  activeIncoming = { id: inviteId, data: inviteData };
+  $("incomingTitle").textContent = group ? "Incoming group video call" : "Incoming video call";
+  $("incomingText").textContent = group
+    ? `${caller} invited you to a group call. Up to 6 people can join.`
+    : `${caller} is calling you.`;
+  $("incomingBanner").classList.add("show");
+  try {
+    if (window.AndroidCall) {
+      if (group && typeof AndroidCall.notifyIncomingGroupCall === "function") {
+        AndroidCall.notifyIncomingGroupCall(caller, inviteData.callId, inviteId);
+      } else if (typeof AndroidCall.notifyIncomingCall === "function") {
+        AndroidCall.notifyIncomingCall(caller, inviteData.callId, inviteId, group ? "group" : "direct");
+      }
+    }
+  } catch (error) { console.warn("Android notification bridge unavailable", error); }
 }
-async function setupPWA() {
-  if ("serviceWorker" in navigator && location.protocol === "https:") {
-    try { serviceWorkerRegistration = await navigator.serviceWorker.register("./sw.js"); }
-    catch (error) { console.warn("Service worker registration failed", error); }
-  }
-}
-window.addEventListener("beforeinstallprompt", event => {
-  event.preventDefault();
-  installPrompt = event;
-  $("installBtn").hidden = false;
-});
-window.addEventListener("appinstalled", () => {
-  installPrompt = null;
-  $("installBtn").hidden = true;
-  $("appHint").textContent = "Silent Video Connect is installed.";
-});
-$("installBtn").addEventListener("click", async () => {
-  if (!installPrompt) {
-    status("In Chrome, open ⋮ menu → Add to Home screen or Install app.");
+
+async function respondToInvite(action, inviteId = activeIncoming?.id) {
+  if (!inviteId || !uid) return;
+  const inviteRef = ref(db, `callInvites/${uid}/${inviteId}`);
+  const snap = await get(inviteRef);
+  if (!snap.exists()) return;
+  const inviteData = snap.val();
+  $("incomingBanner").classList.remove("show");
+  if (activeIncoming?.id === inviteId) activeIncoming = null;
+  if (action === "decline") {
+    await update(inviteRef, { state: "declined", declinedAt: Date.now() });
+    status(`Declined ${inviteData.fromName || "the caller"}'s invitation.`);
     return;
   }
-  installPrompt.prompt();
-  await installPrompt.userChoice;
-  installPrompt = null;
-  $("installBtn").hidden = true;
-});
-$("notifyBtn").addEventListener("click", async () => {
-  if (!("Notification" in window)) return status("This browser does not support notifications.");
-  const permission = await Notification.requestPermission();
-  $("notifyBtn").textContent = permission === "granted" ? "Notifications enabled" : "Enable notifications";
-  status(permission === "granted" ? "Call notifications enabled." : "Notification permission was not granted.");
-});
-setupPWA();
+  await update(inviteRef, { state: "accepted", acceptedAt: Date.now() });
+  if (inviteData.type === "group") {
+    await enterGroupCall(inviteData.callId, false, inviteData.from, inviteData.fromName || "Group host");
+  } else {
+    await enterCall(inviteData.callId, inviteData.from, inviteData.fromName || "Caller", false);
+  }
+}
+
+window.SVCNativeAction = function(action, inviteId) {
+  const normalized = String(action || "").toLowerCase();
+  if (normalized === "decline") return respondToInvite("decline", inviteId);
+  if (normalized === "accept" || normalized === "accept_group" || normalized === "accept_group_call") {
+    return respondToInvite("accept", inviteId);
+  }
+};
 
 
 function setProfileUI() {
@@ -153,7 +159,9 @@ function editName() {
 function watchOnline() {
   globalStops.push(onValue(ref(db, "onlineUsers"), snapshot => {
     const people = Object.entries(snapshot.val() || {}).filter(([id, person]) => id !== uid && person?.online && person.name);
+    onlinePeople = people;
     $("onlineCount").textContent = people.length;
+    $("groupCallBtn").disabled = !myName || !!callId || people.length < 1;
     const list = $("onlineList");
     list.replaceChildren();
     if (!people.length) {
@@ -187,7 +195,6 @@ async function invite(targetId, targetName) {
       if (!inviteData) return;
       if (inviteData.state === "accepted") {
         stop?.(); inviteWatchers.delete(id);
-        notify("Call accepted", `${targetName} accepted your video call.`, `accepted-${id}`);
         await enterCall(id, targetId, targetName, true);
         await remove(inviteRef);
       } else if (inviteData.state === "declined") {
@@ -207,22 +214,40 @@ async function invite(targetId, targetName) {
 }
 
 function watchInvites() {
-  globalStops.push(onChildAdded(ref(db, `callInvites/${uid}`), async snapshot => {
+  globalStops.push(onChildAdded(ref(db, `callInvites/${uid}`), snapshot => {
     const inviteData = snapshot.val();
     if (!inviteData || inviteData.state !== "ringing" || callId) return;
-    notify("Incoming video call", `${inviteData.fromName || "Someone"} is calling you. Open Silent Video Connect to answer.`, `incoming-${snapshot.key}`);
-    const accepted = window.confirm(`${inviteData.fromName || "Someone"} is calling. Accept the silent video call?`);
-    const inviteRef = ref(db, `callInvites/${uid}/${snapshot.key}`);
-    if (accepted) {
-      await update(inviteRef, { state: "accepted", acceptedAt: Date.now() });
-      notify("Call accepted", `You accepted ${inviteData.fromName || "the caller"}'s call.`, `accepted-${snapshot.key}`);
-      await enterCall(inviteData.callId, inviteData.from, inviteData.fromName || "Caller", false);
-    } else {
-      await update(inviteRef, { state: "declined", declinedAt: Date.now() });
-      notify("Call declined", `You declined ${inviteData.fromName || "the caller"}'s call.`, `declined-${snapshot.key}`);
-    }
+    showNativeIncoming(snapshot.key, inviteData);
   }));
 }
+
+async function startGroupCall() {
+  if (!myName || !uid) return status("Save your name and wait until Firebase connects.");
+  if (callId) return status("End your current call first.");
+  const targets = onlinePeople.slice(0, 5);
+  if (!targets.length) return status("No one else is online.");
+  if (onlinePeople.length > 5) status("Inviting the first five people. Group limit is six including you.");
+  const id = `group_${uid}_${Date.now().toString(36)}`;
+  try {
+    await update(ref(db, `callSessions/${id}`), {
+      state: "active", type: "group", hostUid: uid,
+      [`members/${uid}`]: true,
+      [`memberInfo/${uid}`]: { name: myName, joinedAt: Date.now() }
+    });
+    await enterGroupCall(id, true, uid, myName);
+    for (const [targetId, person] of targets) {
+      const inviteId = `${id}_${targetId}`;
+      await set(ref(db, `callInvites/${targetId}/${inviteId}`), {
+        from: uid, fromName: myName, callId: id, type: "group", state: "ringing", createdAt: Date.now()
+      });
+    }
+    status(`Group call started. Invited ${targets.length} people; maximum 6 participants total.`);
+  } catch (error) {
+    status(`Could not start group call: ${error.message}`);
+    await leaveCall(false);
+  }
+}
+
 
 function createPeerConnection() {
   const pc = new RTCPeerConnection(rtcConfig);
@@ -264,7 +289,6 @@ function createPeerConnection() {
   pc.onconnectionstatechange = () => {
     const state = pc.connectionState;
     if (state === "connected") {
-      notify("Video call connected", `You are now connected to ${peerName}.`, `connected-${callId}`);
       status(`Connected to ${peerName}. Camera on, microphone off.`);
       if (!remoteTrackSeen) $("remoteTag").textContent = `${peerName} · connected, waiting for video`;
     }
@@ -294,7 +318,8 @@ function createPeerConnection() {
 
 async function enterCall(id, otherId, otherName, isCaller) {
   if (callId) return;
-  callId = id; peerId = otherId; peerName = otherName;
+  callId = id; peerId = otherId; peerName = otherName; callMode = "direct"; groupHostUid = null; $("groupCallBtn").disabled = true;
+  $("singleRemoteBox").hidden = false; $("groupTiles").replaceChildren(); $("fullscreenBtn").disabled = false;
   pendingIceCandidates = []; remoteDescriptionReady = false; previousRtpCounters.clear();
   remoteMediaStream = null; remoteTrackSeen = false;
   $("remotePreview").srcObject = null;
@@ -389,6 +414,145 @@ async function enterCall(id, otherId, otherName, isCaller) {
   }
 }
 
+
+function pairKey(a, b) { return [a, b].sort().join("__"); }
+function addGroupTile(remoteUid, remoteName, stream) {
+  let tile = document.getElementById(`group_${remoteUid}`);
+  if (!tile) {
+    tile = document.createElement("div"); tile.className = "videoBox"; tile.id = `group_${remoteUid}`;
+    const video = document.createElement("video"); video.autoplay = true; video.playsInline = true;
+    const label = document.createElement("span"); label.textContent = remoteName || "Participant";
+    tile.append(video, label); $("groupTiles").append(tile);
+  }
+  const video = tile.querySelector("video");
+  if (video.srcObject !== stream) video.srcObject = stream;
+  video.play().catch(() => {});
+}
+function removeGroupTile(remoteUid) {
+  document.getElementById(`group_${remoteUid}`)?.remove();
+}
+async function enterGroupCall(id, isHost, hostUid, hostName) {
+  if (callId) return;
+  callId = id; callMode = "group"; groupHostUid = hostUid || null; peerId = null; $("groupCallBtn").disabled = true;
+  peerName = "Group call"; groupPeers.clear(); groupPeerStops.clear(); groupPendingIce.clear(); groupRemoteReady.clear();
+  $("singleRemoteBox").hidden = true; $("groupTiles").replaceChildren();
+  $("leaveBtn").disabled = false; $("fullscreenBtn").disabled = false;
+  status("Starting group video call…");
+  try {
+    const initial = QUALITY[1];
+    localStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: initial.w }, height: { ideal: initial.h }, frameRate: { ideal: initial.fps, max: 24 }, facingMode: "user" },
+      audio: false
+    });
+    $("localPreview").srcObject = localStream;
+    await $("localPreview").play();
+    const root = ref(db, `callSessions/${id}`);
+    await update(root, {
+      state: "active", type: "group",
+      [`members/${uid}`]: true,
+      [`memberInfo/${uid}`]: { name: myName, joinedAt: Date.now() }
+    });
+    await onDisconnect(ref(db, `callSessions/${id}/members/${uid}`)).remove();
+    callStops.push(onValue(ref(db, `callSessions/${id}/members`), async snap => {
+      const members = snap.val() || {};
+      const joined = Object.entries(members).filter(([memberId, active]) => memberId !== uid && active === true);
+      if (Object.keys(members).filter(k => members[k] === true).length > 6) {
+        status("Group limit reached: only 6 participants are allowed.");
+      }
+      for (const [remoteUid] of joined) {
+        if (groupPeers.has(remoteUid)) continue;
+        const infoSnap = await get(ref(db, `callSessions/${id}/memberInfo/${remoteUid}`));
+        const remoteName = infoSnap.val()?.name || "Participant";
+        await createGroupPeer(remoteUid, remoteName, uid.localeCompare(remoteUid) < 0);
+      }
+      for (const remoteUid of [...groupPeers.keys()]) {
+        if (!members[remoteUid]) {
+          const stop = groupPeerStops.get(remoteUid); if (stop) stop();
+          groupPeerStops.delete(remoteUid);
+          groupPeers.get(remoteUid)?.close(); groupPeers.delete(remoteUid);
+          groupRemoteReady.delete(remoteUid); groupPendingIce.delete(remoteUid);
+          removeGroupTile(remoteUid);
+        }
+      }
+      status(`Group call · ${Object.values(members).filter(Boolean).length}/6 participants`);
+    }));
+    callStops.push(onValue(ref(db, `callSessions/${id}/state`), snap => {
+      if (snap.val() === "ended" && callId) leaveCall(false);
+    }));
+    qualityIndex = 1;
+    qualityTimer = setInterval(monitorConnection, 5000);
+    status(isHost ? "Group call started. Waiting for participants…" : `Joining ${hostName}'s group call…`);
+  } catch (error) {
+    status(`Group call error: ${error.message}`);
+    await leaveCall(false);
+  }
+}
+
+async function createGroupPeer(remoteUid, remoteName, shouldOffer) {
+  if (groupPeers.has(remoteUid) || !callId || callMode !== "group") return;
+  const roomId = callId, key = pairKey(uid, remoteUid);
+  const base = `callSessions/${roomId}/peers/${key}`;
+  const pc = new RTCPeerConnection(rtcConfig);
+  groupPeers.set(remoteUid, pc);
+  groupPendingIce.set(remoteUid, []);
+  for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
+  pc.onicecandidate = event => {
+    if (!event.candidate) return;
+    set(push(ref(db, `${base}/candidates/${uid}`)), event.candidate.toJSON()).catch(err => console.warn("Group ICE write failed", err));
+  };
+  pc.ontrack = event => {
+    let stream = event.streams?.[0];
+    if (!stream) {
+      stream = new MediaStream();
+      if (event.track) stream.addTrack(event.track);
+    }
+    addGroupTile(remoteUid, remoteName, stream);
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed") status(`Connection to ${remoteName} failed. A TURN relay may be required.`);
+  };
+  let stopOffer = null, stopAnswer = null;
+  const flushIce = async () => {
+    groupRemoteReady.add(remoteUid);
+    for (const candidate of groupPendingIce.get(remoteUid).splice(0)) {
+      try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (err) { console.debug("Group ICE candidate skipped", err); }
+    }
+  };
+  const stopCandidates = onChildAdded(ref(db, `${base}/candidates/${remoteUid}`), async snap => {
+    const candidate = snap.val(); if (!candidate) return;
+    if (!groupRemoteReady.has(remoteUid)) groupPendingIce.get(remoteUid).push(candidate);
+    else try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (err) { console.debug("Group ICE candidate skipped", err); }
+  });
+  if (shouldOffer) {
+    const offer = await pc.createOffer(); await pc.setLocalDescription(offer);
+    await set(ref(db, `${base}/offer`), { type: offer.type, sdp: offer.sdp, from: uid });
+    stopAnswer = onValue(ref(db, `${base}/answer`), async snap => {
+      const answer = snap.val();
+      if (answer && answer.from === remoteUid && pc.signalingState === "have-local-offer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(answer)); await flushIce();
+      }
+    });
+  } else {
+    stopOffer = onValue(ref(db, `${base}/offer`), async snap => {
+      const offer = snap.val();
+      if (offer && offer.from === remoteUid && pc.signalingState === "stable") {
+        await pc.setRemoteDescription(new RTCSessionDescription(offer)); await flushIce();
+        const answer = await pc.createAnswer(); await pc.setLocalDescription(answer);
+        await set(ref(db, `${base}/answer`), { type: answer.type, sdp: answer.sdp, from: uid });
+      }
+    });
+  }
+  groupPeerStops.set(remoteUid, () => { stopCandidates(); stopOffer?.(); stopAnswer?.(); });
+}
+
+function toggleFullscreen() {
+  const stage = $("callStage");
+  const active = stage.classList.toggle("fullscreenStage");
+  $("fullscreenBtn").textContent = active ? "Exit fullscreen" : "Fullscreen";
+  if (active && stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+  else if (!active && document.fullscreenElement && document.exitFullscreen) document.exitFullscreen().catch(() => {});
+}
+
 async function applyQuality(index, force = false) {
   if (!localStream || applyingQuality) return;
   if (!force && index === qualityIndex) return;
@@ -400,8 +564,8 @@ async function applyQuality(index, force = false) {
       width: { ideal: preset.w }, height: { ideal: preset.h },
       frameRate: { ideal: preset.fps, max: preset.fps }
     });
-    const sender = peerConnection?.getSenders().find(item => item.track?.kind === "video");
-    if (sender) {
+    const senders = [...(peerConnection?.getSenders() || []), ...[...groupPeers.values()].flatMap(pc => pc.getSenders())].filter(item => item.track?.kind === "video");
+    for (const sender of senders) {
       const params = sender.getParameters();
       params.encodings = params.encodings?.length ? params.encodings : [{}];
       params.encodings[0].maxBitrate = preset.bitrate;
@@ -516,14 +680,24 @@ async function leaveCall(notifyPeer = true) {
   qualityTimer = null;
   stopAll(callStops);
   if (notifyPeer && oldCallId && uid) {
-    try { await update(ref(db, `callSessions/${oldCallId}`), { state: "ended", endedBy: uid, endedAt: Date.now() }); }
-    catch {}
+    try {
+      if (callMode === "group" && groupHostUid !== uid) {
+        await remove(ref(db, `callSessions/${oldCallId}/members/${uid}`));
+      } else {
+        await update(ref(db, `callSessions/${oldCallId}`), { state: "ended", endedBy: uid, endedAt: Date.now() });
+      }
+    } catch {}
   }
   if (peerConnection) {
     peerConnection.ontrack = null;
     peerConnection.onicecandidate = null;
     peerConnection.close();
   }
+  for (const [remoteUid, pc] of groupPeers) {
+    try { groupPeerStops.get(remoteUid)?.(); pc.close(); } catch {}
+    removeGroupTile(remoteUid);
+  }
+  groupPeers.clear(); groupPeerStops.clear(); groupPendingIce.clear(); groupRemoteReady.clear();
   peerConnection = null;
   if (localStream) localStream.getTracks().forEach(track => track.stop());
   localStream = null;
@@ -534,18 +708,23 @@ async function leaveCall(notifyPeer = true) {
   if (oldCallId && uid) {
     try { await remove(ref(db, `callSessions/${oldCallId}/members/${uid}`)); } catch {}
   }
-  callId = null; peerId = null; peerName = "";
+  callId = null; peerId = null; peerName = ""; callMode = "direct"; groupHostUid = null; $("groupCallBtn").disabled = !myName || onlinePeople.length < 1;
+  $("singleRemoteBox").hidden = false; $("groupTiles").replaceChildren(); $("fullscreenBtn").disabled = true; $("callStage").classList.remove("fullscreenStage"); $("fullscreenBtn").textContent = "Fullscreen";
   pendingIceCandidates = []; remoteDescriptionReady = false; previousRtpCounters.clear();
   $("leaveBtn").disabled = true;
   $("qualityInfo").textContent = "Adaptive video quality: waiting for a call";
   $("networkInfo").textContent = "Network: waiting";
   status("Call ended. You remain online.");
-  notify("Call ended", "Your video call has ended.", `ended-${oldCallId || Date.now()}`);
 }
 
 $("saveNameBtn").onclick = saveName;
 $("editNameBtn").onclick = editName;
 $("leaveBtn").onclick = () => leaveCall(true);
+$("groupCallBtn").onclick = startGroupCall;
+$("fullscreenBtn").onclick = toggleFullscreen;
+$("acceptIncomingBtn").onclick = () => respondToInvite("accept");
+$("declineIncomingBtn").onclick = () => respondToInvite("decline");
+document.addEventListener("fullscreenchange", () => { if (!document.fullscreenElement && $("callStage").classList.contains("fullscreenStage")) { $("callStage").classList.remove("fullscreenStage"); $("fullscreenBtn").textContent = "Fullscreen"; } });
 $("displayName").addEventListener("keydown", event => { if (event.key === "Enter") saveName(); });
 window.addEventListener("beforeunload", () => {
   if (qualityTimer) clearInterval(qualityTimer);
