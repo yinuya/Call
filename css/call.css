@@ -1,0 +1,11 @@
+.dark{position:fixed;inset:0;background:#0b1412;color:#fff}
+#avatar{width:110px;height:110px;border-radius:50%;background:var(--green);display:grid;place-items:center;font-size:48px}
+.row{display:flex;gap:48px;margin-top:48px}
+#remote{display:grid;height:100%;gap:2px;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));grid-auto-rows:1fr}
+figure{margin:0;position:relative;min-height:0}
+figure img{width:100%;height:100%;object-fit:cover}
+figcaption{position:absolute;left:10px;top:40px;text-shadow:0 1px 3px #000}
+#self{position:absolute;right:12px;bottom:100px;width:28%;max-width:200px;aspect-ratio:3/4;object-fit:cover;border-radius:14px;background:#222}
+#time{position:absolute;top:12px;width:100%;text-align:center}
+nav{position:absolute;bottom:0;width:100%;display:flex;justify-content:center;gap:12px;padding:16px 8px calc(16px + env(safe-area-inset-bottom));background:#0009}
+nav button:not(.red){background:#ffffff2b}
