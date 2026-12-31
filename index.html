@@ -2,7 +2,7 @@
 <link rel="stylesheet" href="css/theme.css"><link rel="stylesheet" href="css/home.css"><link rel="stylesheet" href="css/call.css"></head><body>
 <p id="toast" role="status"></p>
 <section id="login" class="center"><h1>Silent Video Connect</h1><p>Video calls without sound</p><button onclick="login()">Sign in with Google</button></section>
-<section id="setup" class="center" hidden><h2>Your name</h2><input id="name" maxlength="30"><button onclick="saveName()">Finish</button><button class="plain" onclick="logout()">Log out</button></section>
+<section id="setup" class="center" hidden><h2>Your name</h2> <input id="name" maxlength="30"><button onclick="saveName()">Finish</button><button class="plain" onclick="logout()">Log out</button></section>
 <section id="home" hidden><header><b id="hello"></b><span><button onclick="show('setup')">Edit name</button><button onclick="logout()">Log out</button></span></header>
 <ul id="people"></ul><button id="start" onclick="startCall()" hidden></button></section>
 <section id="incoming" class="center dark" hidden><div id="avatar"></div><h2 id="who"></h2><p id="kind"></p><div class="row"><button class="red" onclick="answer(false)">Decline</button><button onclick="answer(true)">Accept</button></div></section>
