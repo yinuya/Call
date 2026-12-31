@@ -1,0 +1,13 @@
+{"rules":{
+"users":{".read":"auth != null","$u":{".write":"auth.uid === $u"}},
+"invites":{"$to":{".read":"auth.uid === $to","$c":{
+ ".write":"auth != null && (auth.uid === $to || !data.exists() || data.child('from').val() === auth.uid)",
+ ".validate":"newData.child('from').val() === auth.uid"}}},
+"calls":{"$c":{".read":"data.child('members/'+auth.uid).exists()",
+ "members":{".write":"auth != null && !data.exists() && newData.child(auth.uid).exists()"},
+ "joined":{"$u":{".write":"auth.uid === $u && root.child('calls/'+$c+'/members/'+$u).exists()"}},
+ "declined":{"$u":{".write":"auth.uid === $u && root.child('calls/'+$c+'/members/'+$u).exists()"}}}},
+"frames":{"$c":{".read":"root.child('calls/'+$c+'/members/'+auth.uid).exists()",
+ "$u":{".write":"auth.uid === $u && root.child('calls/'+$c+'/members/'+$u).exists()",
+ ".validate":"newData.isString() && newData.val().length < 100000"}}}
+}}

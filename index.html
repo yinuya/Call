@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>Silent Video Connect</title>
+<link rel="stylesheet" href="css/theme.css"><link rel="stylesheet" href="css/home.css"><link rel="stylesheet" href="css/call.css"></head><body>
+<p id="toast" role="status"></p>
+<section id="login" class="center"><h1>Silent Video Connect</h1><p>Video calls without sound</p><button onclick="login()">Sign in with Google</button></section>
+<section id="setup" class="center" hidden><h2>Your name</h2><input id="name" maxlength="30"><button onclick="saveName()">Finish</button><button class="plain" onclick="logout()">Log out</button></section>
+<section id="home" hidden><header><b id="hello"></b><span><button onclick="show('setup')">Edit name</button><button onclick="logout()">Log out</button></span></header>
+<ul id="people"></ul><button id="start" onclick="startCall()" hidden></button></section>
+<section id="incoming" class="center dark" hidden><div id="avatar"></div><h2 id="who"></h2><p id="kind"></p><div class="row"><button class="red" onclick="answer(false)">Decline</button><button onclick="answer(true)">Accept</button></div></section>
+<section id="call" class="dark" hidden><div id="remote"></div><video id="self" autoplay muted playsinline></video><span id="time"></span>
+<nav><button onclick="toggleCam(this)">Camera off</button><button onclick="flip()">Switch</button><button class="red" onclick="leave()">End</button></nav></section>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="js/config.js"></script><script src="js/auth.js"></script><script src="js/home.js"></script><script src="js/call.js"></script>
+</body></html>
